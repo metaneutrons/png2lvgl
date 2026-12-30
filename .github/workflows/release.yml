@@ -13,8 +13,9 @@ name: Release
 #   5 package metadata  Homebrew formula and PKGBUILD, signed
 #   6 preflight         channel credentials, verified without mutating anything
 #   7 stage             assets attached to the draft, read back, then prerelease
-#   8 publish           every channel, each verified against its public source
-#   9 promote           latest, only once every channel succeeded
+#   8 crates.io         the one channel that cannot be taken back
+#   9 promote           latest
+#  10 publish-channels  Homebrew, AUR and APT, through metaneutrons/release-hub
 #
 # A tag with a prerelease suffix stops after stage 7. It never reaches the
 # package channels, so it needs none of their credentials, which makes it the
@@ -119,96 +120,31 @@ jobs:
       # Minting the crates.io token is an OIDC exchange, so this job needs an
       # identity token of its own.
       id-token: write
-    env:
-      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-      AUR_SSH_KNOWN_HOSTS: ${{ vars.AUR_SSH_KNOWN_HOSTS }}
-      HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
-      HOMEBREW_APP_CLIENT_ID: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
-      AUR_PACKAGE_NAME: ${{ vars.AUR_PACKAGE_NAME }}
     steps:
-      - name: Require every credential and variable
+      # The hub publishes Homebrew, the AUR and APT. All this repository needs is
+      # the App that may start its workflows.
+      - name: Verify that the hub app issues a token
+        id: hub
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
+          owner: metaneutrons
+          repositories: release-hub
+          permission-actions: write
+
+      - name: Verify that the hub takes requests
+        env:
+          GH_TOKEN: ${{ steps.hub.outputs.token }}
         run: |
           set -euo pipefail
-          for name in AUR_SSH_PRIVATE_KEY AUR_SSH_KNOWN_HOSTS \
-                      HOMEBREW_TAP_REPO HOMEBREW_APP_CLIENT_ID AUR_PACKAGE_NAME; do
-            if [[ -z "${!name:-}" ]]; then
-              echo "::error::RL2001 release value is missing or empty: $name"
+          for workflow in publish.yml publish-homebrew.yml publish-aur.yml; do
+            state=$(gh api "repos/metaneutrons/release-hub/actions/workflows/$workflow" --jq .state)
+            if [[ "$state" != active ]]; then
+              echo "::error::RL2001 $workflow of the release hub is $state"
               exit 1
             fi
           done
-          if [[ ! "$HOMEBREW_TAP_REPO" =~ ^[A-Za-z0-9._-]+/homebrew-tap$ ]]; then
-            echo "::error::RL2002 HOMEBREW_TAP_REPO is malformed: $HOMEBREW_TAP_REPO"
-            exit 1
-          fi
-
-      # RL2002 above guarantees the shape owner/homebrew-tap, so splitting it
-      # here is safe and keeps the tap owner out of the workflow: a project
-      # belonging to an organisation publishes into that organisation's tap,
-      # which is not necessarily this repository's owner.
-      - name: Split the tap coordinates
-        id: tap
-        run: |
-          set -euo pipefail
-          echo "owner=${HOMEBREW_TAP_REPO%%/*}" >> "$GITHUB_OUTPUT"
-          echo "repo=${HOMEBREW_TAP_REPO##*/}" >> "$GITHUB_OUTPUT"
-
-      # Minting is the check. The action asks the installation for exactly the
-      # permissions named here, and issuance fails when the installation does
-      # not hold them, so a missing grant surfaces now rather than half way
-      # through a tap mutation.
-      #
-      # This replaces a probe that needed a stored PAT and read
-      # `permissions.push` from the repository response. That field describes
-      # the calling user's role, not the grant actually issued, so it could
-      # report write for a token that had none.
-      - name: Verify that the tap app issues a scoped token
-        id: tap-probe
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
-          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
-          owner: ${{ steps.tap.outputs.owner }}
-          repositories: ${{ steps.tap.outputs.repo }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-checks: read
-          permission-statuses: read
-
-      - name: Verify the issued token reaches the tap and nothing else
-        env:
-          GH_TOKEN: ${{ steps.tap-probe.outputs.token }}
-        run: |
-          set -euo pipefail
-          mapfile -t reach < <(gh api /installation/repositories \
-            --jq '.repositories[].full_name' | sort)
-          printf 'the token reaches: %s\n' "${reach[*]:-nothing}"
-          if [[ ${#reach[@]} -ne 1 || "${reach[0]}" != "$HOMEBREW_TAP_REPO" ]]; then
-            echo "::error::RL2010 the tap token reaches ${#reach[@]} repositories, expected only ${HOMEBREW_TAP_REPO}"
-            exit 1
-          fi
-
-      - name: Verify the AUR key against the pinned host keys
-        run: |
-          set -euo pipefail
-          install -d -m 0700 "$RUNNER_TEMP/ssh"
-          install -m 0600 /dev/null "$RUNNER_TEMP/ssh/aur"
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$RUNNER_TEMP/ssh/aur"
-          printf '%s\n' "$AUR_SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/ssh/known_hosts"
-          if ! ssh-keygen -y -f "$RUNNER_TEMP/ssh/aur" >/dev/null 2>&1; then
-            echo "::error::RL2020 AUR_SSH_PRIVATE_KEY is not a readable private key"
-            exit 1
-          fi
-          if ! ssh-keygen -F aur.archlinux.org -f "$RUNNER_TEMP/ssh/known_hosts" >/dev/null; then
-            echo "::error::RL2021 AUR_SSH_KNOWN_HOSTS does not contain aur.archlinux.org"
-            exit 1
-          fi
-          if ! ssh -i "$RUNNER_TEMP/ssh/aur" \
-            -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$RUNNER_TEMP/ssh/known_hosts" \
-            aur@aur.archlinux.org help >/dev/null 2>&1; then
-            echo "::error::RL2022 aur.archlinux.org did not accept the release key"
-            exit 1
-          fi
 
       # Minting a token is the entire credential check for crates.io. It proves
       # the OIDC exchange and the trusted publisher entry, it mutates nothing,
@@ -644,12 +580,19 @@ jobs:
             --source-archive "$RUNNER_TEMP/source.tar.gz" \
             --output candidate/PKGBUILD
           bash -n candidate/PKGBUILD
+          # The hub publishes this file as .SRCINFO.
+          docker run --rm --interactive --user nobody --workdir /tmp \
+            archlinux:base-devel@sha256:a26046b7363dad8e2614858f4313949ae9b05c9c5f31de343a54864b9e20806f \
+            bash -c 'cat > PKGBUILD && makepkg --printsrcinfo' \
+            < candidate/PKGBUILD > candidate/png2lvgl.SRCINFO
+          grep -Fqx "$(printf '\tpkgver = %s' "$VERSION")" candidate/png2lvgl.SRCINFO
 
       - name: Sign the package metadata and the checksum inventory
         shell: bash
         run: |
           set -euo pipefail
-          for subject in candidate/png2lvgl.rb candidate/PKGBUILD candidate/SHA256SUMS; do
+          for subject in candidate/png2lvgl.rb candidate/PKGBUILD candidate/png2lvgl.SRCINFO \
+                         candidate/SHA256SUMS; do
             cosign sign-blob --yes --bundle "${subject}.sigstore.json" "$subject"
           done
 
@@ -659,6 +602,7 @@ jobs:
             candidate/SHA256SUMS
             candidate/png2lvgl.rb
             candidate/PKGBUILD
+            candidate/png2lvgl.SRCINFO
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -901,284 +845,9 @@ jobs:
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
             --draft=false --prerelease --latest=false
 
-  publish-homebrew:
-    name: Publish the Homebrew formula
-    needs: [metadata, preflight, stage]
-    if: needs.metadata.outputs.is_prerelease == 'false'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    environment: release
-    env:
-      TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
-      VERSION: ${{ needs.metadata.outputs.version }}
-      TAG: ${{ needs.metadata.outputs.tag }}
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release-candidate
-          path: candidate
-
-      - name: Split the tap coordinates
-        id: tap
-        run: |
-          set -euo pipefail
-          echo "owner=${TAP_REPO%%/*}" >> "$GITHUB_OUTPUT"
-          echo "repo=${TAP_REPO##*/}" >> "$GITHUB_OUTPUT"
-
-      # An installation token lives one hour. The mutation below fits inside
-      # that; the qualification wait afterwards does not, so the merge mints a
-      # second one rather than stretching this one. Both are revoked when the
-      # job ends, which is the action's default.
-      - name: Mint a tap token for the pull request
-        id: token-open
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
-          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
-          owner: ${{ steps.tap.outputs.owner }}
-          repositories: ${{ steps.tap.outputs.repo }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-checks: read
-          permission-statuses: read
-
-      - name: Verify the token and measure the identity the tap will see
-        id: bot
-        env:
-          GH_TOKEN: ${{ steps.token-open.outputs.token }}
-          APP_SLUG: ${{ steps.token-open.outputs.app-slug }}
-        run: |
-          set -euo pipefail
-          mapfile -t reach < <(gh api /installation/repositories \
-            --jq '.repositories[].full_name' | sort)
-          printf 'the token reaches: %s\n' "${reach[*]:-nothing}"
-          if [[ ${#reach[@]} -ne 1 || "${reach[0]}" != "$TAP_REPO" ]]; then
-            echo "::error::RL8002 the tap token reaches ${#reach[@]} repositories, expected only ${TAP_REPO}"
-            exit 1
-          fi
-          # The bot's own public user record. An installation token has no
-          # personal user behind it, so /user would answer about nobody.
-          login="${APP_SLUG}[bot]"
-          id=$(gh api "/users/${login}" --jq .id)
-          if [[ -z "$id" || "$id" == null ]]; then
-            echo "::error::RL8003 no public user record for ${login}"
-            exit 1
-          fi
-          echo "login=$login" >> "$GITHUB_OUTPUT"
-          echo "email=${id}+${login}@users.noreply.github.com" >> "$GITHUB_OUTPUT"
-          printf 'authoring as %s <%s+%s@users.noreply.github.com>\n' "$login" "$id" "$login"
-
-      - name: Open a formula update pull request
-        id: update
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.token-open.outputs.token }}
-          TAP_TOKEN: ${{ steps.token-open.outputs.token }}
-          BOT_LOGIN: ${{ steps.bot.outputs.login }}
-          BOT_EMAIL: ${{ steps.bot.outputs.email }}
-        run: |
-          set -euo pipefail
-          source_formula="${GITHUB_WORKSPACE}/candidate/png2lvgl.rb"
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" \
-            "$RUNNER_TEMP/tap"
-          cd "$RUNNER_TEMP/tap"
-          if [[ -f Formula/png2lvgl.rb ]] && cmp -s "$source_formula" Formula/png2lvgl.rb; then
-            echo 'pr=' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          branch="release/png2lvgl-${VERSION}-${GITHUB_RUN_ID}"
-          # Recorded before the push, so the cleanup step below can remove the
-          # branch even when this step dies part way through.
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
-          git switch -c "$branch"
-          install -m 0644 "$source_formula" Formula/png2lvgl.rb
-          git config user.name "$BOT_LOGIN"
-          git config user.email "$BOT_EMAIL"
-          git add Formula/png2lvgl.rb
-          # The tap fails closed if README.md does not match its formulas.
-          if [[ -x scripts/generate-readme.sh ]]; then
-            scripts/generate-readme.sh
-            git add README.md
-          fi
-          git commit -m "png2lvgl ${VERSION}"
-          git push -u origin "$branch"
-          pr=$(gh pr create --repo "$TAP_REPO" --base main --head "$branch" \
-            --title "png2lvgl ${VERSION}" \
-            --body "Automated update from the verified ${TAG} prerelease assets. The stable release stays blocked until every tap qualification lane passes.")
-          echo "pr=$pr" >> "$GITHUB_OUTPUT"
-          # Recorded so the merge step can prove nothing was pushed onto the
-          # branch while the qualification ran.
-          head=$(gh pr view "$pr" --repo "$TAP_REPO" --json headRefOid --jq .headRefOid)
-          echo "head=$head" >> "$GITHUB_OUTPUT"
-
-      # A branch pushed without a pull request is unreachable and, because the
-      # branch name carries the run id, blocks a re-run of this very job.
-      - name: Remove an orphaned branch from the tap
-        if: failure() && steps.update.outputs.branch != '' && steps.update.outputs.pr == ''
-        env:
-          GH_TOKEN: ${{ steps.token-open.outputs.token }}
-          BRANCH: ${{ steps.update.outputs.branch }}
-        run: gh api -X DELETE "repos/${TAP_REPO}/git/refs/heads/${BRANCH}"
-
-      - name: Require tap qualification
-        if: steps.update.outputs.pr != ''
-        env:
-          GH_TOKEN: ${{ steps.token-open.outputs.token }}
-          PR: ${{ steps.update.outputs.pr }}
-        run: |
-          set -euo pipefail
-          # `gh pr checks --watch` errors out when no check has been registered
-          # yet, which races the tap workflow starting.
-          for attempt in {1..18}; do
-            gh pr checks "$PR" --repo "$TAP_REPO" >/dev/null 2>&1 && break
-            if [[ "$attempt" == 18 ]]; then
-              echo "::error::RL8001 the tap reported no checks for $PR"
-              exit 1
-            fi
-            sleep 10
-          done
-          # Bounded well inside the token's hour, so a stalled tap lane fails
-          # here with a clear message instead of on an expired credential.
-          timeout 45m gh pr checks "$PR" --repo "$TAP_REPO" \
-            --watch --fail-fast --interval 20
-
-      # The wait above may have consumed most of the first token's life, so the
-      # merge uses a fresh one.
-      # Minted unconditionally. With an `if:` here the read-back below needed a
-      # fallback expression, and a credential whose origin only a reader can
-      # resolve is not a demonstrated origin. The unused token in the
-      # no-change case costs one request and is revoked with the others.
-      - name: Mint a tap token for the merge
-        id: token-merge
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
-          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
-          owner: ${{ steps.tap.outputs.owner }}
-          repositories: ${{ steps.tap.outputs.repo }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-checks: read
-          permission-statuses: read
-
-      - name: Recheck the head and the gate, then merge
-        if: steps.update.outputs.pr != ''
-        env:
-          GH_TOKEN: ${{ steps.token-merge.outputs.token }}
-          PR: ${{ steps.update.outputs.pr }}
-          EXPECTED_HEAD: ${{ steps.update.outputs.head }}
-        run: |
-          set -euo pipefail
-          head=$(gh pr view "$PR" --repo "$TAP_REPO" --json headRefOid --jq .headRefOid)
-          if [[ "$head" != "$EXPECTED_HEAD" ]]; then
-            echo "::error::RL8004 the pull request head moved from ${EXPECTED_HEAD} to ${head} during qualification"
-            exit 1
-          fi
-          # The qualification proved the checks on this head. Merging is only
-          # safe while the tap still enforces them, so an emptied gate is an
-          # abort rather than a convenience.
-          #
-          # GitHub guards a branch through two independent mechanisms, and
-          # `repos/OWNER/REPO/rules/branches/main` reports only rulesets. The tap
-          # guards main with classic branch protection, so that endpoint answers
-          # an empty list there even for a fully privileged caller, and reading
-          # it alone called a protected branch unguarded. The branch endpoint
-          # answers for both mechanisms, returns 200 whether or not the branch is
-          # guarded, and needs no permission beyond the ones minted above, unlike
-          # `branches/main/protection`, which requires `administration: read`.
-          branch=$(gh api "repos/${TAP_REPO}/branches/main")
-          if [[ "$(printf '%s' "$branch" | jq -r '.protected')" != "true" ]]; then
-            echo "::error::RL8005 main of ${TAP_REPO} is not protected; refusing to merge into an unguarded branch"
-            exit 1
-          fi
-          # A ruleset does not surface its required checks here, so the count is
-          # reported only for the mechanism that carries it.
-          printf 'main of %s is protected by %s\n' "$TAP_REPO" "$(printf '%s' "$branch" | jq -r '
-            if .protection.enabled
-            then "classic branch protection with \(.protection.required_status_checks.contexts // [] | length) required checks"
-            else "a repository ruleset" end')"
-          gh pr merge "$PR" --repo "$TAP_REPO" --squash --delete-branch
-
-      - name: Verify the formula now on protected main
-        env:
-          GH_TOKEN: ${{ steps.token-merge.outputs.token }}
-        run: |
-          set -euo pipefail
-          gh api "repos/${TAP_REPO}/contents/Formula/png2lvgl.rb?ref=main" \
-            --jq .content | base64 --decode > "$RUNNER_TEMP/published.rb"
-          cmp "$RUNNER_TEMP/published.rb" candidate/png2lvgl.rb
-
-  publish-aur:
-    name: Publish the AUR package
-    needs: [metadata, preflight, stage, publish-homebrew]
-    if: needs.metadata.outputs.is_prerelease == 'false'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: release
-    env:
-      VERSION: ${{ needs.metadata.outputs.version }}
-      AUR_PACKAGE_NAME: ${{ vars.AUR_PACKAGE_NAME }}
-      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-      AUR_SSH_KNOWN_HOSTS: ${{ vars.AUR_SSH_KNOWN_HOSTS }}
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release-candidate
-          path: candidate
-
-      # Own SSH clone rather than a third-party action, with pinned host keys
-      # and StrictHostKeyChecking=yes instead of a trust-on-first-use keyscan.
-      - name: Push the qualified PKGBUILD
-        shell: bash
-        run: |
-          set -euo pipefail
-          install -d -m 0700 "$RUNNER_TEMP/ssh"
-          install -m 0600 /dev/null "$RUNNER_TEMP/ssh/aur"
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$RUNNER_TEMP/ssh/aur"
-          printf '%s\n' "$AUR_SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/ssh/known_hosts"
-          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/ssh/aur -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts"
-          git -c init.defaultBranch=master clone \
-            "ssh://aur@aur.archlinux.org/${AUR_PACKAGE_NAME}.git" "$RUNNER_TEMP/aur"
-          cd "$RUNNER_TEMP/aur"
-          install -m 0644 "$GITHUB_WORKSPACE/candidate/PKGBUILD" PKGBUILD
-          # .SRCINFO is generated, never hand-maintained.
-          docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp \
-            --volume "$PWD:/pkg" --workdir /pkg \
-            archlinux:base-devel@sha256:a26046b7363dad8e2614858f4313949ae9b05c9c5f31de343a54864b9e20806f \
-            makepkg --printsrcinfo > .SRCINFO
-          if [[ -z $(git status --short) ]]; then
-            echo 'AUR already carries this content, nothing to push'
-            exit 0
-          fi
-          git config user.name 'png2lvgl release automation'
-          git config user.email 'aur@metaneutrons.github.io'
-          git add PKGBUILD .SRCINFO
-          git commit -m "png2lvgl ${VERSION}-1"
-          git push origin HEAD:master
-
-      - name: Verify the public AUR metadata
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in {1..20}; do
-            if curl --fail --silent --show-error --get \
-              --data-urlencode 'v=5' --data-urlencode 'type=info' \
-              --data-urlencode "arg[]=${AUR_PACKAGE_NAME}" \
-              https://aur.archlinux.org/rpc | \
-              jq -e --arg version "${VERSION}-1" \
-                '.resultcount == 1 and .results[0].Version == $version' >/dev/null; then
-              exit 0
-            fi
-            if [[ "$attempt" == 20 ]]; then
-              echo "::error::RL8020 the AUR metadata did not converge to ${VERSION}-1"
-              exit 1
-            fi
-            sleep 15
-          done
-
   publish-crates:
     name: Publish to crates.io
-    needs: [metadata, preflight, stage, publish-homebrew, publish-aur]
+    needs: [metadata, preflight, stage]
     if: needs.metadata.outputs.is_prerelease == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1193,10 +862,10 @@ jobs:
       - run: rustup show
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      # Publishing to crates.io cannot be undone, only yanked, so it runs last:
-      # every reversible channel has already been published and verified. A
-      # failed publish is never retried with the same version; the repair is a
-      # patch release.
+      # Publishing to crates.io cannot be undone, only yanked. A failed publish is
+      # never retried with the same version; the repair is a patch release. It
+      # runs before the promotion, so a failure keeps the release a prerelease
+      # and the other channels on their previous version.
       - name: Publish
         env:
           # Short lived, minted above by the trusted publisher exchange.
@@ -1221,7 +890,7 @@ jobs:
 
   promote:
     name: Promote to latest
-    needs: [metadata, publish-homebrew, publish-aur, publish-crates]
+    needs: [metadata, publish-crates]
     if: needs.metadata.outputs.is_prerelease == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1236,149 +905,26 @@ jobs:
           set -euo pipefail
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
 
-  # Stage 10. Not a channel this project publishes to: it holds neither the
-  # archive's signing key nor bucket access, it only attaches attested payloads
-  # and tells the archive they are ready. That is why this sits after `promote`
-  # and not among the channels. The archive reads stable releases only, so a
-  # knock in stage 8 would ask for something that cannot exist yet, the archive
-  # would abort with AR170, and `promote` would wait for the very channel it
-  # blocks.
-  #
-  # A failure here cannot un-promote anything and does not need to: the archive
-  # keeps serving the previous version until the dispatch is repeated. It is
-  # reported rather than swallowed, because an unrepaired one is a doctor
-  # finding.
-  archive-dispatch:
-    name: Hand the release to the APT archive
+  # The release hub publishes these channels and holds their keys. It accepts only
+  # a published stable release, so it is asked after the promotion. Each request
+  # waits for the hub's run, which reads the public result back. A failure rolls
+  # nothing back: that channel keeps its previous version until the job is rerun.
+  publish-channels:
+    name: Publish to ${{ matrix.channel }}
     needs: [metadata, promote]
     if: needs.metadata.outputs.is_prerelease == 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     environment: release
-    env:
-      ARCHIVE_REPO: metaneutrons/release-hub
-      # Two different names for the same archive, and the dispatch takes the
-      # first: `domain` is a choice input listing the manifest directories
-      # under domains/, while the host only appears inside that manifest and in
-      # the public URL. Passing the host is rejected with HTTP 422 before any
-      # run starts.
-      ARCHIVE_DOMAIN: metaneutrons.cc
-      ARCHIVE_HOST: deb.metaneutrons.cc
-      ARCHIVE_PROJECT: png2lvgl
-      VERSION: ${{ needs.metadata.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [homebrew, aur, apt]
     steps:
-      - name: Mint a token for the archive alone
-        id: token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      - uses: metaneutrons/release-hub/request@0735c7638afbbdb33ea731dbec535580e3a7f8a8 # main
         with:
+          channel: ${{ matrix.channel }}
+          project: png2lvgl
+          tag: ${{ needs.metadata.outputs.tag }}
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
-          owner: metaneutrons
-          repositories: release-hub
-          permission-actions: write
-          permission-contents: read
-
-      - name: Verify the token reaches the archive and nothing else
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          set -euo pipefail
-          mapfile -t reach < <(gh api /installation/repositories \
-            --jq '.repositories[].full_name' | sort)
-          printf 'the token reaches: %s\n' "${reach[*]:-nothing}"
-          if [[ ${#reach[@]} -ne 1 || "${reach[0]}" != "$ARCHIVE_REPO" ]]; then
-            echo "::error::RL9001 the dispatch token reaches ${#reach[@]} repositories, expected only ${ARCHIVE_REPO}"
-            exit 1
-          fi
-
-      - name: Knock, and observe the run it starts
-        id: knock
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          set -euo pipefail
-          branch=$(gh api "repos/${ARCHIVE_REPO}" --jq .default_branch)
-          before=$(gh run list --repo "$ARCHIVE_REPO" --workflow=publish.yml \
-            --limit 1 --json databaseId --jq '.[0].databaseId // 0')
-          gh workflow run publish.yml --repo "$ARCHIVE_REPO" --ref "$branch" \
-            -f domain="$ARCHIVE_DOMAIN" -f project="$ARCHIVE_PROJECT"
-          # Never correlate by simply taking the newest run: another domain may
-          # publish at the same moment. Wait for an id that did not exist before
-          # the knock and hold on to exactly that one.
-          run_id=0
-          for _ in {1..24}; do
-            sleep 5
-            candidate=$(gh run list --repo "$ARCHIVE_REPO" --workflow=publish.yml \
-              --limit 1 --json databaseId --jq '.[0].databaseId // 0')
-            if [[ "$candidate" != "$before" ]]; then run_id="$candidate"; break; fi
-          done
-          if [[ "$run_id" == 0 ]]; then
-            echo "::error::RL9002 the dispatch produced no run within 120s"
-            exit 1
-          fi
-          printf 'archive run %s\n' "$run_id"
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-          gh run watch "$run_id" --repo "$ARCHIVE_REPO" --exit-status --interval 20
-
-      # A green archive run is not proof that the archive serves this version.
-      # Take the route a client with Acquire-By-Hash takes: InRelease is the
-      # commit point and is served uncached, the Packages index behind it is
-      # content addressed and therefore cannot go stale. Polling
-      # binary-<arch>/Packages.gz instead reads a mutable path that a CDN caches;
-      # measured on this domain at max-age=14400, which is long enough to fail a
-      # publication that succeeded.
-      - name: Verify what the archive serves, along the client's path
-        run: |
-          set -euo pipefail
-          base="https://${ARCHIVE_HOST}"
-          curl --fail --silent --show-error --location \
-            "${base}/dists/rolling/InRelease" -o "$RUNNER_TEMP/InRelease"
-          for arch in amd64 arm64; do
-            want="main/binary-${arch}/Packages.gz"
-            digest=$(ARCH_PATH="$want" python3 - "$RUNNER_TEMP/InRelease" <<'PY'
-          import re, sys, os
-          want = os.environ["ARCH_PATH"]
-          # The block ends at the first unindented line. A terminator of
-          # ^[A-Za-z-]+: misses SHA512: and SHA256:, because the class has no
-          # digits, and every later section is then read as part of this one.
-          field = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:")
-          inside = False
-          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
-              if field.match(line):
-                  inside = line.startswith("SHA512:")
-                  continue
-              if not inside or not line.startswith(" "):
-                  continue
-              parts = line.split()
-              if len(parts) == 3 and parts[2] == want:
-                  print(parts[0])
-                  break
-          PY
-          )
-            if [[ -z "$digest" ]]; then
-              echo "::error::RL9003 InRelease carries no SHA512 entry for ${want}"
-              exit 1
-            fi
-            # apt asks for SHA512 first. Asking for it too turns a silent
-            # fallback to a weaker digest into a failed release job.
-            # Two by-hash directories exist and they are not interchangeable:
-            # dists/<suite>/by-hash carries the archive state, the package
-            # indices live under the component and architecture. Asking the
-            # first for an index digest answers 404.
-            curl --fail --silent --show-error --location \
-              "${base}/dists/rolling/main/binary-${arch}/by-hash/SHA512/${digest}" \
-              -o "$RUNNER_TEMP/Packages.gz"
-            measured=$(sha512sum "$RUNNER_TEMP/Packages.gz" | cut -d' ' -f1)
-            if [[ "$measured" != "$digest" ]]; then
-              echo "::error::RL9004 by-hash object for ${want} does not match its own name"
-              exit 1
-            fi
-            # Content addressing says what the object should be, not what the
-            # archive put there, hence the comparison above before this one.
-            if ! gzip -dc "$RUNNER_TEMP/Packages.gz" \
-                 | grep -Fqx "Version: ${VERSION}-1"; then
-              echo "::error::RL9005 the ${arch} index does not carry ${ARCHIVE_PROJECT} ${VERSION}-1"
-              exit 1
-            fi
-            printf 'the %s index carries %s %s-1\n' "$arch" "$ARCHIVE_PROJECT" "$VERSION"
-          done
