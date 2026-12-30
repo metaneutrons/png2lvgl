@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.14](https://github.com/metaneutrons/png2lvgl/compare/v0.3.13...v0.3.14) (2026-12-30)
+
+
+### Bug Fixes
+
+* package the manpage from Cargo's new build directory ([#146](https://github.com/metaneutrons/png2lvgl/issues/146)) ([b258d41](https://github.com/metaneutrons/png2lvgl/commit/b258d416e6ac409099bc1cde3429ce4ecb258d2e))
+
 ## [0.3.13](https://github.com/metaneutrons/png2lvgl/compare/v0.3.12...v0.3.13) (2026-12-30)
 
 
