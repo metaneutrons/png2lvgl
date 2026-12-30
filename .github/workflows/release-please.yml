@@ -43,7 +43,7 @@ jobs:
       # for events created with GITHUB_TOKEN as a recursion guard, so CI would
       # never run on the release pull request and its required checks would
       # never appear. An app token is a real actor and triggers CI.
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         id: app-token
         with:
           # The client id is public information, so it is a variable rather
@@ -56,7 +56,7 @@ jobs:
           client-id: ${{ vars.RELEASE_PLEASE_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
 
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5
         id: release
         with:
           token: ${{ steps.app-token.outputs.token }}
